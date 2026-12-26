@@ -43,6 +43,195 @@ function toast(msg) {
 
 const emptyState = () => ({ members: [], groups: [], attendance: {}, notes: {} });
 
+/* ── 백업 파일 검증 ─────────────────────────────────────────
+   백업 불러오기는 현재 데이터를 통째로 바꾸는 작업이라, 형식이 조금이라도
+   이상하면 아무것도 건드리지 않고 거절한다. 통과한 경우에는 아는 필드만
+   골라 정리한(정규화한) 새 객체를 돌려준다. */
+const BACKUP_MAX_BYTES = 5 * 1024 * 1024;
+const BACKUP_LIMITS = { groups: 200, members: 2000, dates: 2000, notesPerDay: 100,
+                        id: 128, name: 50, leaveReason: 60, noteText: 2000 };
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+class BackupError extends Error {}
+const bad = msg => { throw new BackupError(msg); };
+
+const isPlainObject = v => {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const p = Object.getPrototypeOf(v);
+  return p === Object.prototype || p === null;
+};
+/** 객체 안 어디든 __proto__ · constructor · prototype 키가 있으면 거절 */
+function rejectDangerousKeys(v) {
+  if (v === null || typeof v !== 'object') return;
+  for (const k of Object.getOwnPropertyNames(v)) {
+    if (DANGEROUS_KEYS.has(k)) bad('백업 파일에 허용되지 않는 항목 이름(__proto__ 등)이 있어요');
+    rejectDangerousKeys(v[k]);
+  }
+}
+/** 엄격한 YYYY-MM-DD 이고 실제로 있는 날짜인지 (2027-02-31 은 거절) */
+function isValidDateKey(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const [y, m, d] = s.split('-').map(Number);
+  if (m < 1 || m > 12 || d < 1) return false;
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const dim = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return d <= dim[m - 1];
+}
+const isSafeId = v => typeof v === 'string' && v.length > 0 && v.length <= BACKUP_LIMITS.id
+  && !DANGEROUS_KEYS.has(v) && !v.includes('/');
+
+function checkId(v, what) {
+  if (typeof v !== 'string' || v.length === 0) bad(`${what}의 id 가 비어 있거나 글자가 아니에요`);
+  if (v.length > BACKUP_LIMITS.id) bad(`${what}의 id 가 너무 길어요`);
+  if (DANGEROUS_KEYS.has(v) || v.includes('/')) bad(`${what}의 id 에 쓸 수 없는 글자가 있어요`);
+  return v;
+}
+function checkName(v, what) {
+  if (typeof v !== 'string') bad(`${what}의 이름이 글자가 아니에요`);
+  const t = v.trim();
+  if (!t) bad(`${what}의 이름이 비어 있어요`);
+  if (t.length > BACKUP_LIMITS.name) bad(`${what}의 이름이 너무 길어요 (${BACKUP_LIMITS.name}자까지)`);
+  return t;
+}
+function checkOrder(v, fallback, what) {
+  if (v === undefined || v === null) return fallback;
+  if (typeof v !== 'number' || !Number.isFinite(v)) bad(`${what}의 순서(order) 값이 숫자가 아니에요`);
+  return v;
+}
+function checkDateOrNull(v, what, label) {
+  if (v === undefined || v === null || v === '') return null;
+  if (!isValidDateKey(v)) bad(`${what}의 ${label} 날짜가 올바르지 않아요 (YYYY-MM-DD)`);
+  return v;
+}
+
+/**
+ * 백업 데이터 검증 + 정규화.
+ * @param raw  JSON 문자열 또는 파싱된 객체
+ * @returns {{ok:true, data:object} | {ok:false, error:string}}
+ */
+function validateBackupData(raw) {
+  try {
+    let obj = raw;
+    if (typeof raw === 'string') {
+      if (new TextEncoder().encode(raw).length > BACKUP_MAX_BYTES) bad('백업 파일이 너무 커요 (5MB 까지)');
+      try { obj = JSON.parse(raw); }
+      catch { bad('JSON 형식이 올바르지 않아요'); }
+    } else if (isPlainObject(raw)) {
+      let size = 0;
+      try { size = new TextEncoder().encode(JSON.stringify(raw)).length; }
+      catch { bad('백업 내용을 읽을 수 없어요'); }
+      if (size > BACKUP_MAX_BYTES) bad('백업 파일이 너무 커요 (5MB 까지)');
+    }
+    if (!isPlainObject(obj)) bad('백업 파일 형식이 올바르지 않아요 (JSON 객체가 아니에요)');
+    rejectDangerousKeys(obj);
+
+    // groups (없어도 됨)
+    const groupsIn = obj.groups ?? [];
+    if (!Array.isArray(groupsIn)) bad('groups 항목이 목록이 아니에요');
+    if (groupsIn.length > BACKUP_LIMITS.groups) bad(`소그룹이 너무 많아요 (${BACKUP_LIMITS.groups}개까지)`);
+    const groupIds = new Set();
+    const groups = groupsIn.map((g, i) => {
+      const what = `${i + 1}번째 소그룹`;
+      if (!isPlainObject(g)) bad(`${what} 정보가 올바르지 않아요`);
+      const id = checkId(g.id, what);
+      if (groupIds.has(id)) bad('소그룹 id 가 중복되어 있어요');
+      groupIds.add(id);
+      return { id, name: checkName(g.name, what), order: checkOrder(g.order, i, what) };
+    });
+
+    // members (필수)
+    if (!('members' in obj)) bad('members 항목이 없어요');
+    if (!Array.isArray(obj.members)) bad('members 항목이 목록이 아니에요');
+    if (obj.members.length > BACKUP_LIMITS.members) bad(`명단이 너무 많아요 (${BACKUP_LIMITS.members}명까지)`);
+    const memberIds = new Set();
+    const members = obj.members.map((m, i) => {
+      const what = `${i + 1}번째 사람`;
+      if (!isPlainObject(m)) bad(`${what} 정보가 올바르지 않아요`);
+      const id = checkId(m.id, what);
+      if (memberIds.has(id)) bad('명단에 같은 id 가 두 번 있어요');
+      memberIds.add(id);
+      const name = checkName(m.name, what);
+      const who = `'${name}'`;
+
+      let groupId = null;
+      if (m.groupId !== undefined && m.groupId !== null) {
+        if (typeof m.groupId !== 'string') bad(`${who}의 소그룹 값이 올바르지 않아요`);
+        if (m.groupId.length > BACKUP_LIMITS.id) bad(`${who}의 소그룹 값이 너무 길어요`);
+        groupId = groupIds.has(m.groupId) ? m.groupId : null;
+      }
+      let seat = null;
+      if (m.seat !== undefined && m.seat !== null) {
+        if (typeof m.seat !== 'number' || !Number.isFinite(m.seat)) bad(`${who}의 자리 순서 값이 숫자가 아니에요`);
+        seat = m.seat;
+      }
+      let leaveReason = null;
+      if (m.leaveReason !== undefined && m.leaveReason !== null) {
+        if (typeof m.leaveReason !== 'string') bad(`${who}의 장기부재 사유가 글자가 아니에요`);
+        if (m.leaveReason.length > BACKUP_LIMITS.leaveReason) bad(`${who}의 장기부재 사유가 너무 길어요`);
+        leaveReason = m.leaveReason;
+      }
+      const leaveFrom  = checkDateOrNull(m.leaveFrom, who, '장기부재 시작');
+      const leaveTo    = checkDateOrNull(m.leaveTo, who, '장기부재 종료');
+      const joinedFrom = checkDateOrNull(m.joinedFrom, who, '명단 합류');
+      const leftFrom   = checkDateOrNull(m.leftFrom, who, '명단 제외');
+      if (leaveFrom && leaveTo && leaveTo < leaveFrom) bad(`${who}의 장기부재 종료일이 시작일보다 빨라요`);
+      if (joinedFrom && leftFrom && leftFrom < joinedFrom) bad(`${who}의 명단 제외일이 합류일보다 빨라요`);
+
+      return { id, name, groupId, order: checkOrder(m.order, i, who), seat,
+               leaveReason, leaveFrom, leaveTo, joinedFrom, leftFrom };
+    });
+
+    // attendance (없어도 됨)
+    const attendance = {};
+    const attIn = obj.attendance ?? {};
+    if (!isPlainObject(attIn)) bad('attendance 항목이 올바르지 않아요');
+    const attKeys = Object.keys(attIn);
+    if (attKeys.length > BACKUP_LIMITS.dates) bad('출석 기록 날짜가 너무 많아요');
+    for (const k of attKeys) {
+      if (!isValidDateKey(k)) bad(`출석 기록의 날짜 '${String(k).slice(0, 20)}' 가 올바르지 않아요 (YYYY-MM-DD)`);
+      const day = attIn[k];
+      if (!isPlainObject(day)) bad(`${k} 출석 기록이 올바르지 않아요`);
+      const out = {};
+      for (const id of Object.keys(day)) {
+        const v = day[id];
+        if (typeof v !== 'boolean') bad(`${k} 출석 기록에 참/거짓이 아닌 값이 있어요`);
+        if (v && memberIds.has(id)) out[id] = true;   // 명단에 없는 사람의 기록은 버린다
+      }
+      attendance[k] = out;
+    }
+
+    // notes (없어도 됨)
+    const notes = {};
+    const notesIn = obj.notes ?? {};
+    if (!isPlainObject(notesIn)) bad('notes 항목이 올바르지 않아요');
+    const noteKeys = Object.keys(notesIn);
+    if (noteKeys.length > BACKUP_LIMITS.dates) bad('메모 날짜가 너무 많아요');
+    for (const k of noteKeys) {
+      if (!isValidDateKey(k)) bad(`메모의 날짜 '${String(k).slice(0, 20)}' 가 올바르지 않아요 (YYYY-MM-DD)`);
+      const day = notesIn[k];
+      if (!isPlainObject(day)) bad(`${k} 메모가 올바르지 않아요`);
+      const ids = Object.keys(day);
+      if (ids.length > BACKUP_LIMITS.notesPerDay) bad(`${k} 메모가 너무 많아요 (${BACKUP_LIMITS.notesPerDay}개까지)`);
+      const out = {};
+      for (const id of ids) {
+        if (!isSafeId(id)) bad(`${k} 메모의 id 가 올바르지 않아요`);
+        const n = day[id];
+        if (!isPlainObject(n)) bad(`${k} 메모 내용이 올바르지 않아요`);
+        if (typeof n.text !== 'string' || n.text.length < 1) bad(`${k} 메모 내용이 비어 있거나 글자가 아니에요`);
+        if (n.text.length > BACKUP_LIMITS.noteText) bad(`${k} 메모가 너무 길어요 (${BACKUP_LIMITS.noteText}자까지)`);
+        if (typeof n.at !== 'number' || !Number.isFinite(n.at)) bad(`${k} 메모의 시간 값이 올바르지 않아요`);
+        out[id] = { text: n.text, at: n.at };
+      }
+      notes[k] = out;
+    }
+
+    return { ok: true, data: { members, groups, attendance, notes } };
+  } catch (e) {
+    if (e instanceof BackupError) return { ok: false, error: e.message };
+    return { ok: false, error: '백업 파일을 확인하는 중 문제가 생겼어요' };
+  }
+}
+
 /* ── 백엔드: 로컬 ─────────────────────────────────────────── */
 function LocalBackend() {
   let state = emptyState();
@@ -115,7 +304,15 @@ function LocalBackend() {
       if (!Object.keys(day).length) delete state.notes[dateKey];
       save();
     },
-    async replaceAll(next) { state = { ...emptyState(), ...next }; save(); }
+    async replaceAll(next) {
+      // 한 번 더 검증하고, 정리된 내용만 저장한다 (모르는 필드는 저장하지 않음)
+      const checked = validateBackupData(next);
+      if (!checked.ok) throw new Error(checked.error);
+      const prev = state;
+      state = checked.data;
+      try { save(); }
+      catch (e) { state = prev; throw e; }   // 저장 실패 시 이전 상태 유지
+    }
   };
 }
 
@@ -203,42 +400,95 @@ function FirebaseBackend(auth) {
       await fb.setDoc(doc('notes', dateKey), { [id]: fb.deleteField() }, { merge: true });
     },
     async replaceAll(next) {
-      const batchJobs = [];
-      for (const d of cache.members.keys())    batchJobs.push(fb.deleteDoc(doc('members', d)));
-      for (const d of cache.groups.keys())     batchJobs.push(fb.deleteDoc(doc('groups', d)));
-      for (const d of cache.attendance.keys()) batchJobs.push(fb.deleteDoc(doc('attendance', d)));
-      for (const d of cache.notes.keys())      batchJobs.push(fb.deleteDoc(doc('notes', d)));
-      await Promise.all(batchJobs);
+      // 1) 먼저 검증 — 형식이 틀리면 Firestore 는 전혀 건드리지 않는다
+      const checked = validateBackupData(next);
+      if (!checked.ok) throw new Error(checked.error);
+      const data = checked.data;
 
-      const idMap = new Map();
-      for (const g of next.groups ?? []) {
-        const r = await fb.addDoc(col('groups'), { name: g.name, order: g.order ?? 0 });
-        idMap.set(g.id, r.id);
-      }
-      const mMap = new Map();
-      for (const m of next.members ?? []) {
-        const r = await fb.addDoc(col('members'), {
-          name: m.name, groupId: m.groupId ? (idMap.get(m.groupId) ?? null) : null, order: m.order ?? 0,
-          // 자리 순서와 장기 부재 구간도 함께 복원한다 (빠뜨리면 백업에서 되살릴 때 사라진다)
-          seat: m.seat ?? null,
-          leaveReason: m.leaveReason ?? null,
-          leaveFrom: m.leaveFrom ?? null,
-          leaveTo: m.leaveTo ?? null,
-          // 명단 적용 기간(합류일·명단에서 빠진 날)도 함께 복원한다
-          joinedFrom: m.joinedFrom ?? null,
-          leftFrom: m.leftFrom ?? null
+      // 2) 기존 문서 id 와 날짜별 내용(되돌리기용)을 기억해 둔다
+      const oldGroupIds       = [...cache.groups.keys()];
+      const oldMemberIds      = [...cache.members.keys()];
+      const oldAttendanceKeys = [...cache.attendance.keys()];
+      const oldNoteKeys       = [...cache.notes.keys()];
+      const oldAttendance = new Map([...cache.attendance].map(([k, v]) => [k, structuredClone(v)]));
+      const oldNotes      = new Map([...cache.notes].map(([k, v]) => [k, structuredClone(v)]));
+
+      // 작업을 450개씩 묶어 배치로 보낸다 (Firestore 배치 한도 500)
+      const commitOps = async ops => {
+        for (let i = 0; i < ops.length; i += 450) {
+          const batch = fb.writeBatch(db);
+          for (const op of ops.slice(i, i + 450)) op(batch);
+          await batch.commit();
+        }
+      };
+
+      // 3) 새 소그룹·명단 문서 id 를 미리 정해 둔다
+      const idMap = new Map(), mMap = new Map();
+      const newGroupRefs  = data.groups.map(g => { const r = fb.doc(col('groups'));  idMap.set(g.id, r.id); return r; });
+      const newMemberRefs = data.members.map(m => { const r = fb.doc(col('members')); mMap.set(m.id, r.id); return r; });
+      const createdRefs = [...newGroupRefs, ...newMemberRefs];
+      const touchedAtt = [], touchedNotes = [];
+      let allWritten = false;
+
+      try {
+        // 4) 새 소그룹·명단을 먼저 쓴다 (실패해도 기존 데이터는 그대로)
+        const rosterOps = [];
+        data.groups.forEach((g, i) => {
+          const ref = newGroupRefs[i];
+          rosterOps.push(b => b.set(ref, { name: g.name, order: g.order }));
         });
-        mMap.set(m.id, r.id);
-      }
-      for (const [dateKey, day] of Object.entries(next.attendance ?? {})) {
-        const remapped = {};
-        for (const oldId of Object.keys(day)) { const n = mMap.get(oldId); if (n) remapped[n] = true; }
-        if (Object.keys(remapped).length) await fb.setDoc(doc('attendance', dateKey), remapped);
-      }
-      // 메모는 위에서 지워지기만 하고 되살리지 않았다 → 백업에 있던 메모를 그대로 복원한다
-      for (const [dateKey, day] of Object.entries(next.notes ?? {})) {
-        if (day && typeof day === 'object' && Object.keys(day).length)
-          await fb.setDoc(doc('notes', dateKey), day);
+        data.members.forEach((m, i) => {
+          const ref = newMemberRefs[i];
+          rosterOps.push(b => b.set(ref, {
+            name: m.name, groupId: m.groupId ? (idMap.get(m.groupId) ?? null) : null, order: m.order,
+            seat: m.seat, leaveReason: m.leaveReason, leaveFrom: m.leaveFrom, leaveTo: m.leaveTo,
+            joinedFrom: m.joinedFrom, leftFrom: m.leftFrom
+          }));
+        });
+        await commitOps(rosterOps);
+
+        // 5) 새 출석·메모를 쓴다 (같은 날짜 문서는 새 내용으로 바뀐다)
+        const dayOps = [];
+        for (const [dateKey, day] of Object.entries(data.attendance)) {
+          const remapped = {};
+          for (const oldId of Object.keys(day)) { const n = mMap.get(oldId); if (n) remapped[n] = true; }
+          touchedAtt.push(dateKey);
+          dayOps.push(b => b.set(doc('attendance', dateKey), remapped));
+        }
+        for (const [dateKey, day] of Object.entries(data.notes)) {
+          touchedNotes.push(dateKey);
+          dayOps.push(b => b.set(doc('notes', dateKey), day));
+        }
+        await commitOps(dayOps);
+        allWritten = true;
+
+        // 6) 새 데이터가 모두 써진 뒤에야 기존 문서를 지운다
+        //    (새 백업에도 있는 날짜는 5)에서 이미 새 내용으로 바뀌었으므로 지우지 않는다)
+        const newAtt = new Set(Object.keys(data.attendance));
+        const newNotes = new Set(Object.keys(data.notes));
+        const delOps = [];
+        for (const id of oldGroupIds)  delOps.push(b => b.delete(doc('groups', id)));
+        for (const id of oldMemberIds) delOps.push(b => b.delete(doc('members', id)));
+        for (const k of oldAttendanceKeys) if (!newAtt.has(k))   delOps.push(b => b.delete(doc('attendance', k)));
+        for (const k of oldNoteKeys)       if (!newNotes.has(k)) delOps.push(b => b.delete(doc('notes', k)));
+        await commitOps(delOps);
+      } catch (err) {
+        if (!allWritten) {
+          // 쓰기 도중 실패: 새로 만든 문서를 지우고, 덮어쓴 날짜는 원래 내용으로 되돌린다
+          try {
+            const undo = createdRefs.map(ref => b => b.delete(ref));
+            for (const k of touchedAtt)
+              undo.push(oldAttendance.has(k)
+                ? b => b.set(doc('attendance', k), oldAttendance.get(k))
+                : b => b.delete(doc('attendance', k)));
+            for (const k of touchedNotes)
+              undo.push(oldNotes.has(k)
+                ? b => b.set(doc('notes', k), oldNotes.get(k))
+                : b => b.delete(doc('notes', k)));
+            await commitOps(undo);
+          } catch { /* 되돌리기까지 실패하면 원래 오류를 그대로 알린다 */ }
+        }
+        throw err;
       }
     }
   };
@@ -1758,7 +2008,7 @@ function download(filename, text, type) {
 
 function importDialog() {
   openSheet(`<h2>백업 불러오기</h2>
-    <p class="sub">JSON 파일을 고르거나 내용을 붙여넣으세요. <b>현재 데이터는 모두 대체됩니다.</b></p>
+    <p class="sub">JSON 파일을 고르거나 내용을 붙여넣으세요. <b>현재 데이터는 모두 대체됩니다.</b> 불러오기 직전에 지금 데이터를 자동 백업 파일로 내려받아요.</p>
     <button class="btn primary block" id="i-pick">파일 선택</button>
     <input type="file" id="i-file" accept=".json,application/json" hidden />
     <p class="sub" style="margin:14px 0 6px">또는 직접 붙여넣기</p>
@@ -1766,19 +2016,41 @@ function importDialog() {
     <div class="actions"><button class="btn" data-close>취소</button>
     <button class="btn danger" id="i-ok">불러오기</button></div>`,
   (sh, close) => {
+    let busy = false;
     const apply = async raw => {
-      let data;
-      try { data = JSON.parse(raw); }
-      catch { toast('JSON 형식이 올바르지 않아요'); return; }
-      if (!Array.isArray(data.members)) { toast('members 항목이 없어요'); return; }
+      if (busy) return;
+      // 검증을 먼저 — 틀리면 창을 닫지도, 데이터를 건드리지도 않는다
+      const checked = validateBackupData(typeof raw === 'string' ? raw : '');
+      if (!checked.ok) { toast(checked.error); return; }
+      const data = checked.data;
+
+      busy = true;
       close();
-      await backend.replaceAll(data);
-      toast(`${data.members.length}명 · ${Object.keys(data.attendance ?? {}).length}회 불러왔어요`);
+      let savedCopy = false;
+      try {
+        // 지금 데이터가 있으면 복원 직전 상태를 파일로 내려받아 언제든 되돌릴 수 있게 한다
+        if (S.members.length > 0 || Object.keys(S.attendance ?? {}).length > 0) {
+          const d = new Date();
+          const stamp = `${toKey(d)}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+          download(`출석부-복원전-자동백업-${stamp}.json`, JSON.stringify(S, null, 2), 'application/json');
+          savedCopy = true;
+        }
+        await backend.replaceAll(data);
+        toast(`${data.members.length}명 · ${Object.keys(data.attendance).length}회 불러왔어요`);
+      } catch (e) {
+        console.error(e);
+        toast(savedCopy
+          ? '불러오는 중 오류가 났어요. 방금 내려받은 복원 전 자동 백업 파일로 되돌릴 수 있어요'
+          : '불러오는 중 오류가 났어요. 잠시 뒤 다시 시도해 주세요');
+      } finally {
+        busy = false;
+      }
     };
     // 백업 파일은 수십 KB 라 붙여넣기가 어렵다 — 파일 선택을 기본 경로로 둔다
     $('#i-pick', sh).onclick = () => $('#i-file', sh).click();
     $('#i-file', sh).onchange = async e => {
       const f = e.target.files?.[0]; if (!f) return;
+      if (f.size > BACKUP_MAX_BYTES) { toast('백업 파일이 너무 커요 (5MB 까지)'); e.target.value = ''; return; }
       apply(await f.text());
     };
     $('#i-ok', sh).onclick = () => apply($('#i-json', sh).value);
