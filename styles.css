@@ -335,6 +335,10 @@ main {
 }
 .chip.on-leave { background: transparent; box-shadow: inset 0 0 0 1px var(--line); color: var(--text-muted); }
 .chip.on-leave small { margin-left: 5px; font-size: 11px; opacity: .85; }
+/* 명단 적용 기간 안내 (합류 예정·이명) — 작고 흐리게 */
+.chip small { margin-left: 5px; font-size: 11px; font-weight: 500; opacity: .8; }
+.roster-side h2 { color: var(--text-muted); }
+.roster-side .chip { color: var(--text-muted); background: transparent; box-shadow: inset 0 0 0 1px var(--hairline); }
 
 /* ── 저장 상태 — 명단 카드 아래 작은 한 줄 ─────────────────
    체크는 이미 자동 저장되지만, 확인하고 싶을 때 누를 수 있게 둔다. */
@@ -520,6 +524,7 @@ body.in-settings .dock-tab.is-active svg { stroke-width: 1.5; }
 .strip { display: inline-flex; gap: 3px; margin-top: 8px; }
 .strip i { width: 8px; height: 8px; border-radius: 2px; background: var(--surface-2); display: block; }
 .strip i.on { background: var(--data); }
+.strip i.out { background: transparent; }   /* 명단에 없던 주 (합류 전·이명 후) */
 /* 장기 부재였던 주 — 결석이 아니라 '계산에서 빠진 주' */
 .strip i.lv { background: repeating-linear-gradient(45deg,
   var(--text-muted) 0 2px, transparent 2px 4px); opacity: .55; }
@@ -557,12 +562,12 @@ body.in-settings .dock-tab.is-active svg { stroke-width: 1.5; }
 .sheet h2 { margin: 0 0 6px; font-size: 21px; font-weight: 700; letter-spacing: -.6px; }
 .sheet .sub { margin: 0 0 20px; font-size: 14px; font-weight: 400; color: var(--text-muted); line-height: 1.6; }
 .sheet label.field { display: block; margin-bottom: 16px; font-size: 13px; font-weight: 600; color: var(--text-secondary); }
-.sheet input[type=text], .sheet input[type=password], .sheet textarea, .sheet select {
+.sheet input[type=date], .sheet input[type=text], .sheet input[type=password], .sheet textarea, .sheet select {
   width: 100%; margin-top: 8px; padding: 14px; font-size: 16px; font-weight: 400;
   font-family: inherit; border-radius: var(--r-ctrl);
   border: 1px solid transparent; background: var(--surface-2); color: var(--text-primary);
 }
-.sheet input[type=text]:focus, .sheet input[type=password]:focus, .sheet textarea:focus, .sheet select:focus {
+.sheet input[type=date]:focus, .sheet input[type=text]:focus, .sheet input[type=password]:focus, .sheet textarea:focus, .sheet select:focus {
   outline: none; border-color: var(--text-primary); background: var(--surface);
 }
 .sheet textarea { min-height: 96px; resize: vertical; line-height: 1.6; }

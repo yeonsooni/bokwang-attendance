@@ -1,6 +1,6 @@
 /* 보광중앙교회 청년부 출석부
  * - 백엔드 2종: 로컬(localStorage) / 클라우드(Firebase Firestore 실시간 공유)
- * - 상태 모양: { members:[{id,name,groupId,order}], groups:[{id,name,order}],
+ * - 상태 모양: { members:[{id,name,groupId,order,seat,leaveReason,leaveFrom,leaveTo,joinedFrom,leftFrom}], groups:[{id,name,order}],
  *               attendance:{ "YYYY-MM-DD": { memberId:true } } }
  */
 
@@ -223,7 +223,10 @@ function FirebaseBackend(auth) {
           seat: m.seat ?? null,
           leaveReason: m.leaveReason ?? null,
           leaveFrom: m.leaveFrom ?? null,
-          leaveTo: m.leaveTo ?? null
+          leaveTo: m.leaveTo ?? null,
+          // 명단 적용 기간(합류일·명단에서 빠진 날)도 함께 복원한다
+          joinedFrom: m.joinedFrom ?? null,
+          leftFrom: m.leftFrom ?? null
         });
         mMap.set(m.id, r.id);
       }
@@ -231,6 +234,11 @@ function FirebaseBackend(auth) {
         const remapped = {};
         for (const oldId of Object.keys(day)) { const n = mMap.get(oldId); if (n) remapped[n] = true; }
         if (Object.keys(remapped).length) await fb.setDoc(doc('attendance', dateKey), remapped);
+      }
+      // 메모는 위에서 지워지기만 하고 되살리지 않았다 → 백업에 있던 메모를 그대로 복원한다
+      for (const [dateKey, day] of Object.entries(next.notes ?? {})) {
+        if (day && typeof day === 'object' && Object.keys(day).length)
+          await fb.setDoc(doc('notes', dateKey), day);
       }
     }
   };
@@ -275,8 +283,29 @@ const onLeaveAt = (m, dateKey) => {
   if (m.leaveTo && dateKey >= m.leaveTo) return false;
   return true;
 };
-const activeAt = dateKey => membersSorted().filter(m => !onLeaveAt(m, dateKey));
-const leaveAt  = dateKey => membersSorted().filter(m =>  onLeaveAt(m, dateKey));
+/** 명단 적용 기간 — 합류·이명처럼 '명단 자체'가 바뀌는 날을 날짜로 기억한다.
+ *  joinedFrom: 이 날부터 명단에 있다 (그 전 날짜에는 없던 사람).
+ *  leftFrom:   이 날부터 명단에서 빠진다 (이명·전출 등, 그 전 기록은 그대로).
+ *  둘 다 없으면 예전처럼 늘 명단에 있는 사람이다. 기록은 지우지 않으므로
+ *  나중에 명단을 바꿔도 지난 주의 명단·통계는 달라지지 않는다. */
+const inRosterAt = (m, dateKey) => {
+  if (m.joinedFrom && dateKey < m.joinedFrom) return false;
+  if (m.leftFrom && dateKey >= m.leftFrom) return false;
+  return true;
+};
+const activeAt = dateKey => membersSorted().filter(m => inRosterAt(m, dateKey) && !onLeaveAt(m, dateKey));
+const leaveAt  = dateKey => membersSorted().filter(m => inRosterAt(m, dateKey) &&  onLeaveAt(m, dateKey));
+/** '27.1.3' 처럼 짧게 */
+const shortDate = k => { const d = fromKey(k); return String(d.getFullYear()).slice(2) + '.' + (d.getMonth() + 1) + '.' + d.getDate(); };
+/** 소그룹·내보내기처럼 '지금 명단'을 보는 곳의 기준일 — 오늘과 가장 최근 모임 중 늦은 날 */
+const rosterToday = () => { const t = toKey(new Date()); const a = statsAsOf(); return a > t ? a : t; };
+/** 이름 옆에 붙일 작은 안내: '27.1.3부터' / '27.1.3 이명' */
+function rosterHint(m, day) {
+  if (m.joinedFrom && day < m.joinedFrom) return shortDate(m.joinedFrom) + '부터';
+  if (m.leftFrom && day < m.leftFrom)     return shortDate(m.leftFrom) + ' 이명 예정';
+  if (m.leftFrom)                          return shortDate(m.leftFrom) + ' 이명';
+  return '';
+}
 /** 통계 기준 시점 — 가장 최근 모임(없으면 오늘) */
 const statsAsOf = () => sessionKeys().at(-1) ?? toKey(new Date());
 const groupsSorted  = () => [...S.groups].sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || byName(a, b));
@@ -734,34 +763,41 @@ function computeStats() {
   const members  = activeAt(asOf);
   const total    = members.length;
 
-  const weekly = recent.map(k => ({ key: k, count: presentCount(k) }));
+  // 분모(전체)는 그 주의 명단 기준 — 나중에 합류하거나 빠진 사람 때문에 지난 주 비율이 바뀌지 않게.
+  // 출석 수는 예전처럼 실제 체크된 인원 그대로 둔다.
+  const weekly = recent.map(k => ({ key: k, count: presentCount(k), total: activeAt(k).length }));
+
+  // 그 주에 명단에 없었거나(합류 전·이명 후) 장기 부재였던 사람-주는 소그룹 출석률에서도 뺀다
+  const countedAt = (m, k) => inRosterAt(m, k) && !onLeaveAt(m, k);
+  const groupRate = (name, ms, win) => {
+    let hit = 0, denom = 0;
+    for (const k of win) for (const m of ms) {
+      if (!countedAt(m, k)) continue;
+      denom++; if (isPresent(k, m.id)) hit++;
+    }
+    return { name, size: ms.length, rate: denom ? hit / denom : 0,
+             avg: win.length ? hit / win.length : 0 };
+  };
 
   const groupRows = groupsSorted().map(g => {
     const ms = members.filter(m => m.groupId === g.id);
     const win = sessions.slice(-8);
-    let hit = 0;
-    for (const k of win) for (const m of ms) if (isPresent(k, m.id)) hit++;
-    const denom = ms.length * win.length;
-    return { name: g.name, size: ms.length, rate: denom ? hit / denom : 0,
-             avg: win.length ? hit / win.length : 0 };
+    return groupRate(g.name, ms, win);
   }).filter(r => r.size > 0);
 
   const unassignedMs = members.filter(m => !m.groupId || !S.groups.some(g => g.id === m.groupId));
   if (unassignedMs.length) {
     const win = sessions.slice(-8);
-    let hit = 0;
-    for (const k of win) for (const m of unassignedMs) if (isPresent(k, m.id)) hit++;
-    const denom = unassignedMs.length * win.length;
-    groupRows.push({ name: '미배정', size: unassignedMs.length,
-      rate: denom ? hit / denom : 0, avg: win.length ? hit / win.length : 0 });
+    groupRows.push(groupRate('미배정', unassignedMs, win));
   }
 
   // 개인별 + 챙길 사람
   const people = members.map(m => {
     // 장기 부재였던 주는 그 사람의 계산에서 통째로 빠진다.
     // 군 복무 2년 뒤 복귀한 사람이 '연속 100회 결석'으로 잡히지 않도록.
-    const mine  = sessions.filter(k => !onLeaveAt(m, k));
-    const strip = recent.map(k => onLeaveAt(m, k) ? 'leave' : isPresent(k, m.id) ? 'on' : 'off');
+    // 명단에 없던 주(합류 전·이명 후)도 마찬가지로 그 사람의 계산에서 빠진다.
+    const mine  = sessions.filter(k => countedAt(m, k));
+    const strip = recent.map(k => !inRosterAt(m, k) ? 'out' : onLeaveAt(m, k) ? 'leave' : isPresent(k, m.id) ? 'on' : 'off');
     const first = mine.findIndex(k => isPresent(k, m.id));       // 첫 출석 = 합류 시점으로 간주
     const since = first === -1 ? [] : mine.slice(first);
 
@@ -816,7 +852,13 @@ function computeStats() {
     .filter(Boolean)
     .sort((a, b) => b.drop - a.drop || b.rPrior - a.rPrior || byName(a.m, b.m));
 
-  return { sessions, recent, weekly, groupRows, people, care, away, never, drops, total };
+  // 기준 시점에 이미 명단에서 빠졌거나 아직 합류 전인 사람 — 순위에서 빼고 따로 조용히 보여준다
+  const former = membersSorted().filter(m => m.leftFrom && !inRosterAt(m, asOf))
+    .map(m => ({ m, hint: rosterHint(m, asOf) }));
+  const upcoming = membersSorted().filter(m => m.joinedFrom && asOf < m.joinedFrom && !(m.leftFrom && asOf >= m.leftFrom))
+    .map(m => ({ m, hint: rosterHint(m, asOf) }));
+
+  return { sessions, recent, weekly, groupRows, people, care, away, never, drops, total, former, upcoming };
 }
 
 function renderStats() {
@@ -875,6 +917,10 @@ function renderStats() {
     <h2>개인별 출석률</h2>
     <p class="sub">최근 ${st.weekly.length}회 · 왼쪽이 오래된 주</p>
     ${[...st.people].sort((a, b) => a.overall - b.overall).map(personRow).join('')}
+    ${st.former.length ? `<p class="legend-note">명단에서 빠진 분 ${st.former.length}명 — ${
+      st.former.map(x => `${esc(x.m.name)} (${esc(x.hint)})`).join(', ')} · 지난 기록은 그대로 남아 있어요</p>` : ''}
+    ${st.upcoming.length ? `<p class="legend-note">합류 예정 ${st.upcoming.length}명 — ${
+      st.upcoming.map(x => `${esc(x.m.name)} (${esc(x.hint)})`).join(', ')}</p>` : ''}
   </div>`;
 
   // 주별 차트 상호작용
@@ -883,8 +929,9 @@ function renderStats() {
     const show = () => {
       const w = st.weekly[+el.dataset.wk];
       const p = prettyDate(w.key);
-      const rate = st.total ? Math.round(w.count / st.total * 100) : 0;
-      detail.textContent = `${p.sub.split(' · ')[0]} ${p.main} ${dayLabel(fromKey(w.key))} · 출석 ${w.count}명 · 전체의 ${rate}%`;
+      const denom = w.total ?? st.total;
+      const rate = denom ? Math.round(w.count / denom * 100) : 0;
+      detail.textContent = `${p.sub.split(' · ')[0]} ${p.main} ${dayLabel(fromKey(w.key))} · 출석 ${w.count}명 · 전체 ${denom}명 중 ${rate}%`;
     };
     el.addEventListener('pointerenter', show);
     el.addEventListener('click', show);
@@ -900,22 +947,27 @@ const careRow = c => {
       <div class="who">${esc(c.m.name)}<small>연속 ${c.streak}회 결석 · ${esc(groupName(c.m.groupId))}</small></div>
       <div class="why">${lastTxt} · 그 전 ${c.prior8.length}회는 ${Math.round(c.rPrior * 100)}% 출석
         · 전체 ${Math.round(c.overall * 100)}%</div>
-      <div class="strip">${c.strip.map(v => `<i class="${v === 'on' ? 'on' : v === 'leave' ? 'lv' : ''}"></i>`).join('')}</div>
+      <div class="strip">${c.strip.map(v => `<i class="${stripCls(v)}"></i>`).join('')}</div>
     </div>
   </div>`;
 };
 
 /* 소그룹 탭 — 편성 현황 보기 ------------------------------- */
 function renderGroups() {
-  const all = membersSorted();
+  const day = rosterToday();
+  // 지금 명단에 있는 사람만 편성에 센다. 빠진 분·합류 예정은 아래 따로 모아 둔다(눌러서 관리 가능).
+  const all  = membersSorted().filter(m => inRosterAt(m, day));
+  const gone = membersSorted().filter(m => m.leftFrom && day >= m.leftFrom);
+  const soon = membersSorted().filter(m => m.joinedFrom && day < m.joinedFrom && !(m.leftFrom && day >= m.leftFrom));
   const gs  = groupsSorted();
   const unassigned = all.filter(m => !m.groupId || !S.groups.some(g => g.id === m.groupId));
   const assigned = all.length - unassigned.length;
 
   const chips = ms => ms.length
-    ? ms.map(m => { const away = onLeaveAt(m, statsAsOf());
+    ? ms.map(m => { const away = onLeaveAt(m, day); const hint = rosterHint(m, day);
         return `<button class="chip${away ? ' on-leave' : ''}" data-mid="${m.id}">${esc(m.name)}${
-          away ? `<small>${esc(m.leaveReason)}</small>` : ''}</button>`; }).join('')
+          away ? `<small>${esc(m.leaveReason)}</small>` : ''}${
+          hint ? `<small>${esc(hint)}</small>` : ''}</button>`; }).join('')
     : '<span class="chip muted">아직 아무도 없어요</span>';
 
   let html = `
@@ -947,6 +999,14 @@ function renderGroups() {
     <div class="chips">${unassigned.length ? chips(unassigned)
       : '<span class="chip muted">모두 배치 완료</span>'}</div>
   </div>
+  ${soon.length ? `<div class="card roster-side">
+    <div class="ghead"><h2>합류 예정</h2><span class="cnt">${soon.length}명</span></div>
+    <div class="chips">${chips(soon)}</div>
+  </div>` : ''}
+  ${gone.length ? `<div class="card roster-side">
+    <div class="ghead"><h2>명단에서 빠진 분</h2><span class="cnt">${gone.length}명</span></div>
+    <div class="chips">${chips(gone)}</div>
+  </div>` : ''}
   <button class="btn primary block" id="btn-add-group">+ 소그룹 만들기</button>`;
 
   $('#groups-body').innerHTML = html;
@@ -972,13 +1032,14 @@ const dropRow = d => `<div class="care">
     <div class="why">이전 ${d.prior8.length}회 중 ${d.nPrior}회 → 최근 ${d.last4.length}회 중 ${d.nRecent}회
       ${d.streak >= 2 ? ` · 연속 ${d.streak}회 결석` : ''}
       ${d.lastSeen ? ` · ${prettyDate(d.lastSeen).main} 마지막 출석` : ''}</div>
-    <div class="strip">${d.strip.map(v => `<i class="${v === 'on' ? 'on' : v === 'leave' ? 'lv' : ''}"></i>`).join('')}</div>
+    <div class="strip">${d.strip.map(v => `<i class="${stripCls(v)}"></i>`).join('')}</div>
   </div>
 </div>`;
 
+const stripCls = v => v === 'on' ? 'on' : v === 'leave' ? 'lv' : v === 'out' ? 'out' : '';
 const personRow = p => `<div class="stat-row">
   <span class="nm">${esc(p.m.name)}</span>
-  <span class="strip">${p.strip.map(v => `<i class="${v === 'on' ? 'on' : v === 'leave' ? 'lv' : ''}"></i>`).join('')}</span>
+  <span class="strip">${p.strip.map(v => `<i class="${stripCls(v)}"></i>`).join('')}</span>
   <span class="vl">${Math.round(p.overall * 100)}%</span>
 </div>`;
 
@@ -1113,10 +1174,14 @@ function memberActions(id) {
   const away = onLeaveAt(m, currentDate);
   const week = prettyDate(currentDate).main;
   openSheet(`<h2>${esc(m.name)}</h2>
-    <p class="sub">소그룹: ${esc(groupName(m.groupId))}${away ? ` · 장기 부재 (${esc(m.leaveReason)})` : ''}</p>
+    <p class="sub">소그룹: ${esc(groupName(m.groupId))}${away ? ` · 장기 부재 (${esc(m.leaveReason)})` : ''}${
+      m.joinedFrom || m.leftFrom ? ` · 명단 ${[
+        m.joinedFrom ? `${shortDate(m.joinedFrom)}부터` : '',
+        m.leftFrom ? `${shortDate(m.leftFrom)}부터 빠짐` : ''].filter(Boolean).join(', ')}` : ''}</p>
     <div class="menu">
       <button class="btn" id="m-rename">이름 수정</button>
       <button class="btn" id="m-group">소그룹 정하기</button>
+      <button class="btn" id="m-period">명단 적용 기간</button>
       ${away ? `<button class="btn" id="m-reason">부재 사유 수정</button>` : ''}
       <button class="btn" id="m-leave">${away ? '복귀시키기' : '장기부재로 옮기기'}</button>
       <button class="btn danger" id="m-del">명단에서 삭제</button>
@@ -1126,6 +1191,7 @@ function memberActions(id) {
     $('#m-rename', sh).onclick = () => { close();
       promptDialog('이름 수정', '이름', m.name, v => backend.updateMember(id, { name: v })); };
     $('#m-group', sh).onclick  = () => { close(); pickGroupDialog(id); };
+    $('#m-period', sh).onclick = () => { close(); rosterPeriodDialog(id); };
     // 사유만 고치기 — 복귀 처리했다 다시 지정하지 않아도 되게
     $('#m-reason', sh)?.addEventListener('click', () => { close();
       promptDialog('부재 사유', '예: 군 복무', m.leaveReason ?? '',
@@ -1139,6 +1205,33 @@ function memberActions(id) {
     $('#m-del', sh).onclick    = () => { close();
       confirmDialog(`${m.name} 삭제`, '출석 기록도 함께 지워집니다. 되돌릴 수 없어요.', '삭제',
         async () => { await backend.removeMember(id); toast('삭제했어요'); }); };
+  });
+}
+
+/** 명단 적용 기간 — 합류일·명단에서 빠지는 날. 지난 기록은 건드리지 않는다. */
+function rosterPeriodDialog(id) {
+  const m = S.members.find(x => x.id === id); if (!m) return;
+  openSheet(`<h2>${esc(m.name)} · 명단 적용 기간</h2>
+    <p class="sub">날짜를 정하면 그 날부터 명단에 들어오거나 빠집니다.
+    <b>지난 출석 기록과 지난 주 통계는 그대로</b> 남아요. 비워 두면 제한이 없습니다.</p>
+    <label class="field">명단에 들어온 날 (이 날부터 표시)
+      <input type="date" id="rp-join" value="${esc(m.joinedFrom ?? '')}"></label>
+    <label class="field">명단에서 빠지는 날 (이 날부터 표시 안 함 · 이명 등)
+      <input type="date" id="rp-left" value="${esc(m.leftFrom ?? '')}"></label>
+    <div class="actions"><button class="btn" data-close>취소</button>
+    <button class="btn primary" id="rp-ok">저장</button></div>`,
+  (sh, close) => {
+    $('#rp-ok', sh).onclick = async () => {
+      const joinedFrom = $('#rp-join', sh).value || null;
+      const leftFrom   = $('#rp-left', sh).value || null;
+      if (joinedFrom && leftFrom && leftFrom <= joinedFrom) {
+        toast('빠지는 날은 들어온 날보다 뒤여야 해요'); return;
+      }
+      close();
+      await backend.updateMember(id, { joinedFrom, leftFrom });
+      lastSig = null;
+      toast('명단 적용 기간을 저장했어요');
+    };
   });
 }
 
@@ -1494,11 +1587,16 @@ function attendanceTable() {
   const head = ['이름', '소그룹', '상태', ...keys, '출석횟수', '출석률'];
   const rows = ms.map(m => {
     // 장기 부재였던 주는 결석이 아니므로 출석률 분모에서도 뺀다
-    const counted = keys.filter(k => !onLeaveAt(m, k));
+    // 명단에 없던 주(합류 전·이명 후)도 결석이 아니므로 출석률 분모에서 뺀다
+    const counted = keys.filter(k => inRosterAt(m, k) && !onLeaveAt(m, k));
     const hits = counted.filter(k => isPresent(k, m.id)).length;
-    return [m.name, groupName(m.groupId),
-            onLeaveAt(m, asOf) ? `장기 부재 (${m.leaveReason})` : '',
-            ...keys.map(k => onLeaveAt(m, k) ? '부재' : isPresent(k, m.id) ? 'O' : ''),
+    const status = [
+      m.leftFrom ? `${shortDate(m.leftFrom)} ${asOf >= m.leftFrom ? '이명' : '이명 예정'}`
+        : onLeaveAt(m, asOf) ? `장기 부재 (${m.leaveReason})` : '',
+      m.joinedFrom ? `${shortDate(m.joinedFrom)}부터` : ''
+    ].filter(Boolean).join(' · ');
+    return [m.name, groupName(m.groupId), status,
+            ...keys.map(k => !inRosterAt(m, k) ? '-' : onLeaveAt(m, k) ? '부재' : isPresent(k, m.id) ? 'O' : ''),
             hits, counted.length ? Math.round(hits / counted.length * 100) + '%' : ''];
   });
   return [head, ...rows];
@@ -1520,12 +1618,18 @@ function weeklyTable() {
 /** 소그룹 편성 */
 function groupTable() {
   const head = ['소그룹', '인원', '명단'];
+  const day = rosterToday();
+  const current = membersSorted().filter(m => inRosterAt(m, day));
   const rows = groupsSorted().map(g => {
-    const ms = membersSorted().filter(m => m.groupId === g.id);
+    const ms = current.filter(m => m.groupId === g.id);
     return [g.name, ms.length, ms.map(m => m.name).join(', ')];
   });
-  const none = membersSorted().filter(m => !m.groupId || !S.groups.some(g => g.id === m.groupId));
+  const none = current.filter(m => !m.groupId || !S.groups.some(g => g.id === m.groupId));
   if (none.length) rows.push(['미배정', none.length, none.map(m => m.name).join(', ')]);
+  const soon = membersSorted().filter(m => m.joinedFrom && day < m.joinedFrom && inRosterAt(m, m.joinedFrom));
+  if (soon.length) rows.push(['합류 예정', soon.length, soon.map(m => `${m.name} (${shortDate(m.joinedFrom)}부터)`).join(', ')]);
+  const gone = membersSorted().filter(m => m.leftFrom && day >= m.leftFrom);
+  if (gone.length) rows.push(['명단에서 빠짐', gone.length, gone.map(m => `${m.name} (${shortDate(m.leftFrom)})`).join(', ')]);
   return [head, ...rows];
 }
 
